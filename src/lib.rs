@@ -45,6 +45,9 @@ mod voiput;
 mod backends;
 mod native;
 
+// M4: Qwen3-ASR ローカル認識
+pub mod local;
+
 // M8-1: ホットキー監視
 pub mod hotkey;
 
@@ -73,8 +76,9 @@ pub use backends::mac::MacSpeechBackend;
 #[cfg(target_os = "windows")]
 pub use backends::win::WinSpeechBackend;
 pub use pipeline::streamer::{
-    AsrBackend, BackendWrapper, PseudoAsrStreamer, StreamerConfig, StreamerEvent, StreamerLocale,
+    BackendWrapper, PseudoAsrStreamer, StreamerConfig, StreamerEvent, StreamerLocale,
 };
+pub use trate::AsrBackend;
 pub use pipeline::vad::VadConfig as VadProcessorConfig;
 pub use pipeline::vad::VadProcessor;
 pub use pipeline::vad::VadType as VadProcessorType;

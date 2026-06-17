@@ -46,6 +46,16 @@ pub enum StreamerLocale {
     En,
 }
 
+impl StreamerLocale {
+    /// ロケールコードを &str として返す（trate::AsrBackend::insert_punctuation 互換）
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ja => "ja",
+            Self::En => "en",
+        }
+    }
+}
+
 /// ストリーマーから出力されるイベント
 #[derive(Debug, Clone)]
 pub enum StreamerEvent {
@@ -57,19 +67,9 @@ pub enum StreamerEvent {
     PostCorrectionFinished,
 }
 
-// ============================================================================
-// AsrBackend: バックエンドが実装すべきトレイト
-// ============================================================================
-
-pub trait AsrBackend: Send {
-    fn transcribe(&mut self, samples: &[f32]) -> Result<String>;
-    fn post_correct(&mut self, text: &str) -> Result<String>;
-    fn model_name(&self) -> String;
-    fn record_asr_usage(&mut self, duration_ms: u64);
-    fn insert_punctuation(&mut self, text: &str, _locale: &StreamerLocale) -> Result<String> {
-        Ok(text.to_string())
-    }
-}
+// AsrBackend トレイトは trate crate に移行済み。
+// 互換性のため streamer.rs から再公開する（M3-3 で openai.rs の import を trate 直参照に変更）。
+pub use trate::AsrBackend;
 
 /// バックエンドを PostCorrectionProcessor から呼び出せるようにするためのラッパー
 pub struct BackendWrapper<B>(pub Arc<Mutex<B>>);
@@ -224,10 +224,19 @@ pub struct PseudoAsrStreamer<B: AsrBackend + Send + Sync + 'static> {
 }
 
 impl<B: AsrBackend + Send + Sync + 'static> PseudoAsrStreamer<B> {
+    /// PseudoAsrStreamer を構築する。
+    ///
+    /// - `backend`: 音声認識（transcribe）用のバックエンド
+    /// - `tx`: Streamer からのイベント送信チャネル
+    /// - `config`: VAD・Denoiser・PostCorrection 等の設定
+    /// - `post_correct_backend`: 事後補正 (PostCorrection) 専用のバックエンド。
+    ///   `Some` の場合は transcribe と post_correct を分離できる。
+    ///   `None` の場合は従来通り `backend` を post_correct にも使用する。
     pub fn new(
         backend: B,
         tx: mpsc::Sender<StreamerEvent>,
         config: StreamerConfig,
+        post_correct_backend: Option<Arc<dyn PostCorrectionBackend>>,
     ) -> Result<Self> {
         let sample_rate = INTERNAL_TARGET_RATE as usize;
         let pre_padding_samples_cnt =
@@ -247,8 +256,12 @@ impl<B: AsrBackend + Send + Sync + 'static> PseudoAsrStreamer<B> {
             interval_ms: config.post_correction_interval_ms,
         };
 
+        // 事後補正バックエンド: 注入があればそちらを優先、なければ backend_wrapper を使用
+        let pc_backend: Arc<dyn PostCorrectionBackend> =
+            post_correct_backend.unwrap_or_else(|| backend_wrapper as Arc<dyn PostCorrectionBackend>);
+
         let post_correction_processor =
-            PostCorrectionProcessor::new(backend_wrapper, pc_config, is_speaking.clone());
+            PostCorrectionProcessor::new(pc_backend, pc_config, is_speaking.clone());
 
         Ok(Self {
             config,
@@ -559,7 +572,7 @@ impl<B: AsrBackend + Send + Sync + 'static> PseudoAsrStreamer<B> {
 
             let punctuated_text = {
                 let mut guard = self.backend.lock().unwrap();
-                match guard.insert_punctuation(&window_text, &self.config.locale) {
+                match guard.insert_punctuation(&window_text, self.config.locale.as_str()) {
                     Ok(text) => text,
                     Err(e) => {
                         log::error!("Punctuation failed: {}", e);
@@ -618,8 +631,8 @@ mod tests {
         fn post_correct(&mut self, text: &str) -> Result<String> {
             Ok(format!("[corrected] {}", text))
         }
-        fn model_name(&self) -> String {
-            "mock".to_string()
+        fn backend_name(&self) -> &'static str {
+            "mock"
         }
         fn record_asr_usage(&mut self, _duration_ms: u64) {}
     }
@@ -641,7 +654,7 @@ mod tests {
         let backend = MockBackend {
             call_count: Arc::new(Mutex::new(0)),
         };
-        let mut streamer = PseudoAsrStreamer::new(backend, tx, make_config()).unwrap();
+        let mut streamer = PseudoAsrStreamer::new(backend, tx, make_config(), None).unwrap();
         // start/stop without any data should not panic
         let _ = streamer.start();
         streamer.stop();
@@ -653,7 +666,7 @@ mod tests {
         let backend = MockBackend {
             call_count: Arc::new(Mutex::new(0)),
         };
-        let mut streamer = PseudoAsrStreamer::new(backend, tx, make_config()).unwrap();
+        let mut streamer = PseudoAsrStreamer::new(backend, tx, make_config(), None).unwrap();
         let _ = streamer.start();
         streamer.stop();
         let _ = streamer.start();

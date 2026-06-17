@@ -18,9 +18,10 @@ use voiput::{
     apply_replaces, get_tokenizer, init, is_worthy_to_run_asr, play_commit_sound, play_ready_sound,
 };
 use voiput::{
-    InputMode, InternalResampler, LocaleCode, OpenAIBackend, OpenAiConfig, PostCorrectionBackend,
-    PostCorrectionConfig, ProcessorOutput, PunctuationMachine, SignalFilterConfig, SincResampler,
-    SttEngine, VadModelPaths, VoiputConfig,
+    InputMode, InternalResampler, LocaleCode, LocalAsrKind, OpenAIBackend, OpenAiConfig,
+    PostCorrectionBackend, PostCorrectionConfig, ProcessorOutput, PunctuationMachine,
+    Qwen3AsrConfig, Qwen3AsrModelPaths, SignalFilterConfig, SincResampler, SttEngine, VadModelPaths,
+    VoiputConfig,
 };
 use voiput::{PostCorrectionProcessor, SttModelType};
 use voiput::{
@@ -74,6 +75,7 @@ fn parse_args() -> Option<CliArgs> {
                 if i < args.len() {
                     engine = match args[i].as_str() {
                         "openai" => SttEngine::OpenAI,
+                        "local" => SttEngine::Local { backend: LocalAsrKind::Qwen3Asr },
                         _ => SttEngine::Os,
                     };
                 }
@@ -123,6 +125,16 @@ fn parse_args() -> Option<CliArgs> {
 struct MockPostCorrectBackend;
 
 /// モデルファイルの絶対パスを返す（CARGO_MANIFEST_DIR からの相対パスを解決）
+/// システムの論理コア数の半分を推論スレッド数として返す。
+///
+/// 自動調整により過剰なスレッド生成を防ぎ、他プロセスとのリソース競合を避ける。
+/// 最小値は 1。
+fn auto_num_threads() -> i32 {
+    std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).max(1) as i32)
+        .unwrap_or(1)
+}
+
 fn model_path(name: &str) -> String {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     format!("{}/models/{}", manifest_dir, name)
@@ -345,6 +357,21 @@ fn build_voiput_config(args: &CliArgs) -> VoiputConfig {
                 model: "gpt-4o-mini-transcribe".into(),
             });
         }
+    }
+
+    // Local エンジン（Qwen3-ASR）用設定（--engine local の場合のみ）
+    if matches!(args.engine, SttEngine::Local { .. }) {
+        builder = builder.qwen3_asr_config(Qwen3AsrConfig {
+            model_paths: Qwen3AsrModelPaths {
+                encoder: model_path("qwen3-asr/encoder.int8.onnx"),
+                decoder: model_path("qwen3-asr/decoder.int8.onnx"),
+                conv_frontend: model_path("qwen3-asr/conv_frontend.onnx"),
+                tokenizer_dir: model_path("qwen3-asr/tokenizer"),
+            },
+            provider: "cpu".into(),
+            num_threads: auto_num_threads(),
+            debug: false,
+        });
     }
 
     // Denoiser の無効化（--no-denoiser）
@@ -586,7 +613,7 @@ fn test_vad(_args: &CliArgs) -> bool {
             min_silence_duration: 0.2,
             min_speech_duration: 0.25,
             max_speech_duration: 25.0,
-            num_threads: 4,
+            num_threads: auto_num_threads(),
         };
         match VadProcessor::new(config, is_speaking) {
             Ok(vad) => {
@@ -805,8 +832,8 @@ impl AsrBackend for MockStreamerBackend {
     fn post_correct(&mut self, text: &str) -> anyhow::Result<String> {
         Ok(format!("[corrected] {}", text))
     }
-    fn model_name(&self) -> String {
-        "mock".to_string()
+    fn backend_name(&self) -> &'static str {
+        "mock"
     }
     fn record_asr_usage(&mut self, _duration_ms: u64) {}
 }
@@ -831,7 +858,7 @@ fn test_streamer(_args: &CliArgs) -> bool {
     let call_count = Arc::new(Mutex::new(0usize));
     let backend = MockStreamerBackend { call_count };
 
-    match PseudoAsrStreamer::new(backend, tx, config) {
+    match PseudoAsrStreamer::new(backend, tx, config, None) {
         Ok(mut streamer) => {
             println!("  ✓ PseudoAsrStreamer::new() 成功");
             match streamer.start() {
